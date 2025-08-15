@@ -1,0 +1,11 @@
+[package]
+name = "NSVS"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tokio = { version = "1.0", features = ["full"] }
+bytes = "1.0"
+cpal = "0.16.0"
+ctrlc = "3.4"
+opus = "0.3.0"
