@@ -39,7 +39,11 @@ fn main() -> std::io::Result<()> {
                 
                 // Детальный вывод содержимого пакета
                 let packet_type = if size == 1 {
-                    "Keep-alive"
+                    if buf[0] == 0x01 {
+                        "Silence"
+                    } else {
+                        "Keep-alive"
+                    }
                 } else if size <= 10 {
                     "Control"
                 } else {
@@ -71,8 +75,8 @@ fn main() -> std::io::Result<()> {
                 
                 println!("[DEBUG] Type: {}, Hex: {}, {}", packet_type, hex_dump, text_preview);
                 
-                // Пересылка аудиопакетов (>1 байта)
-                if size > 1 {
+                // Пересылка пакетов тишины (0x01) и голосовых пакетов (>1 байта)
+                if size == 1 && buf[0] == 0x01 || size > 1 {
                     // Собираем адреса для пересылки заранее
                     let client_addrs: Vec<SocketAddr> = clients.keys().cloned().collect();
                     
