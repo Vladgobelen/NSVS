@@ -3,7 +3,7 @@ use std::{
     time::{Instant, Duration},
     collections::HashMap,
     thread,
-    str
+    str,
 };
 
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -14,7 +14,7 @@ fn main() -> std::io::Result<()> {
     
     // Создаем сокет
     let socket = UdpSocket::bind("0.0.0.0:38592")?;
-    socket.set_nonblocking(false)?;
+    socket.set_nonblocking(true)?;  // Сделать неблокирующим
     println!("[SERVER] Listening on {}", socket.local_addr()?);
     
     let mut clients = HashMap::<SocketAddr, Instant>::new();
@@ -75,8 +75,8 @@ fn main() -> std::io::Result<()> {
                 
                 println!("[DEBUG] Type: {}, Hex: {}, {}", packet_type, hex_dump, text_preview);
                 
-                // Пересылка пакетов тишины (0x01) и голосовых пакетов (>1 байта)
-                if size == 1 && buf[0] == 0x01 || size > 1 {
+                // Пересылка всех пакетов кроме keep-alive (>1 байт)
+                if size > 1 {
                     // Собираем адреса для пересылки заранее
                     let client_addrs: Vec<SocketAddr> = clients.keys().cloned().collect();
                     
@@ -120,6 +120,6 @@ fn main() -> std::io::Result<()> {
         }
         
         // Пауза для уменьшения нагрузки на CPU
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(1));
     }
 }
