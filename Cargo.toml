@@ -9,3 +9,4 @@ bytes = "1.0"
 cpal = "0.16.0"
 ctrlc = "3.4"
 opus = "0.3.0"
+uuid = { version = "1.18.0", features = ["v4"] }

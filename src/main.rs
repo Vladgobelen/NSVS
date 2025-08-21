@@ -1,139 +1,150 @@
 use std::{
     net::{UdpSocket, SocketAddr},
     time::{Instant, Duration},
-    collections::HashMap,
-    thread,
-    str,
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
 };
+use uuid::Uuid;
 
-const CLIENT_TIMEOUT: Duration = Duration::from_secs(60); // Увеличенный таймаут для неактивных клиентов
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(60);
 const BUFFER_SIZE: usize = 4000;
-const MAX_DUPLICATE_CHECK: usize = 100; // Максимальное количество последних sequence numbers для проверки
+const MAX_DUPLICATE_CHECK: usize = 1000;
+const CLIENT_ID_LEN: usize = 16;
+const REGISTER_PREFIX: &[u8] = b"REGISTER:";
 
 struct ClientInfo {
+    addr: SocketAddr,
     last_seen: Instant,
-    last_sequence_numbers: Vec<u32>, // Хранение последних sequence numbers для проверки дубликатов
+    last_sequence_numbers: HashSet<(Uuid, u32)>, 
 }
 
 fn main() -> std::io::Result<()> {
-    println!("[SERVER] Starting UDP voice server with debug...");
+    println!("[SERVER] Starting UDP voice server with ClientID support...");
     
-    // Создаем сокет
     let socket = UdpSocket::bind("0.0.0.0:38592")?;
-    socket.set_nonblocking(true)?;  // Сделать неблокирующим
+    socket.set_nonblocking(false)?; 
+    socket.set_read_timeout(Some(Duration::from_millis(10)))?; 
+    
     println!("[SERVER] Listening on {}", socket.local_addr()?);
     
-    let mut clients = HashMap::<SocketAddr, ClientInfo>::new();
+    let clients: Arc<Mutex<HashMap<Uuid, ClientInfo>>> = Arc::new(Mutex::new(HashMap::new()));
     let mut buf = [0u8; BUFFER_SIZE];
     let mut packet_count = 0;
     
     println!("[SERVER] Ready for connections. Waiting for clients...");
     
     loop {
-        // Получение пакетов
         match socket.recv_from(&mut buf) {
             Ok((size, addr)) => {
                 packet_count += 1;
                 
-                // Обновление информации о клиенте или регистрация нового клиента
-                let client_info = clients.entry(addr)
-                    .or_insert_with(|| {
-                        println!("[SERVER] New client connected: {}", addr);
-                        ClientInfo {
-                            last_seen: Instant::now(),
-                            last_sequence_numbers: Vec::with_capacity(MAX_DUPLICATE_CHECK),
-                        }
-                    });
-                
-                client_info.last_seen = Instant::now();
-                
-                // Расширенная отладка
-                println!("[SERVER] Packet #{}: {} bytes from {}", packet_count, size, addr);
-                
-                // Детальный вывод содержимого пакета
-                let packet_type = if size == 1 {
-                    if buf[0] == 0x01 {
-                        "Silence"
-                    } else {
-                        "Keep-alive"
-                    }
-                } else if size <= 10 {
-                    "Control"
-                } else {
-                    "Voice"
-                };
-                
-                // Hex-дамп первых 16 байт
-                let mut hex_dump = String::with_capacity(64);
-                for i in 0..size.min(16) {
-                    hex_dump.push_str(&format!("{:02X} ", buf[i]));
-                }
-                if size > 16 {
-                    hex_dump.push_str("...");
-                }
-                
-                // Попытка интерпретации как текста (для отладки)
-                let text_preview = if size > 1 && buf[0].is_ascii() {
-                    let text_end = buf[..size].iter()
-                        .position(|&b| !b.is_ascii() && b != b' ' && b != b'\n' && b != b'\r')
-                        .unwrap_or(size);
-                    
-                    match str::from_utf8(&buf[0..text_end.min(32)]) {
-                        Ok(s) if !s.trim().is_empty() => format!("Text: '{}'", s.trim()),
-                        _ => "Binary data".to_string(),
-                    }
-                } else {
-                    "Binary data".to_string()
-                };
-                
-                println!("[DEBUG] Type: {}, Hex: {}, {}", packet_type, hex_dump, text_preview);
-                
-                // Проверка на дубликаты для голосовых пакетов
-                let is_duplicate = if size > 4 {
-                    let seq_num = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
-                    
-                    // Проверяем, не является ли этот sequence number дубликатом
-                    if client_info.last_sequence_numbers.contains(&seq_num) {
-                        true
-                    } else {
-                        // Добавляем sequence number в список последних
-                        client_info.last_sequence_numbers.push(seq_num);
+                if size > REGISTER_PREFIX.len() && &buf[..REGISTER_PREFIX.len()] == REGISTER_PREFIX {
+                    if size == REGISTER_PREFIX.len() + CLIENT_ID_LEN {
+                        let client_id_bytes: [u8; CLIENT_ID_LEN] = buf[REGISTER_PREFIX.len()..REGISTER_PREFIX.len() + CLIENT_ID_LEN].try_into().unwrap();
+                        let client_id = Uuid::from_bytes(client_id_bytes);
                         
-                        // Ограничиваем размер списка
-                        if client_info.last_sequence_numbers.len() > MAX_DUPLICATE_CHECK {
-                            client_info.last_sequence_numbers.remove(0);
+                        let mut clients_guard = clients.lock().unwrap();
+                        clients_guard.entry(client_id).and_modify(|e| {
+                            e.addr = addr;
+                            e.last_seen = Instant::now();
+                            println!("[SERVER] Client {} re-registered from {}", client_id, addr);
+                        }).or_insert_with(|| {
+                            println!("[SERVER] New client registered: {} from {}", client_id, addr);
+                            ClientInfo {
+                                addr,
+                                last_seen: Instant::now(),
+                                last_sequence_numbers: HashSet::with_capacity(MAX_DUPLICATE_CHECK),
+                            }
+                        });
+                    } else {
+                        println!("[WARNING] Malformed registration packet from {}", addr);
+                    }
+                    continue;
+                }
+
+                if size < CLIENT_ID_LEN + 4 {
+                    if size <= 1 {
+                         // Keep-alive пакеты не пересылаем
+                         continue;
+                    }
+                    println!("[WARNING] Unidentified short packet ({} bytes) from {}", size, addr);
+                    continue;
+                }
+
+                let sender_id_bytes: [u8; CLIENT_ID_LEN] = buf[..CLIENT_ID_LEN].try_into().unwrap();
+                let sender_id = Uuid::from_bytes(sender_id_bytes);
+                let payload_start = CLIENT_ID_LEN;
+
+                let is_registered = {
+                    let clients_guard = clients.lock().unwrap();
+                    clients_guard.contains_key(&sender_id)
+                };
+
+                if !is_registered {
+                    println!("[WARNING] Packet from unregistered client {} ({}).", sender_id, addr);
+                    continue;
+                }
+
+                {
+                    let mut clients_guard = clients.lock().unwrap();
+                    if let Some(client_info) = clients_guard.get_mut(&sender_id) {
+                        client_info.addr = addr;
+                        client_info.last_seen = Instant::now();
+                    } else {
+                        println!("[WARNING] Client info disappeared after check for {}", sender_id);
+                        continue;
+                    }
+                }
+
+                let is_duplicate = if size > payload_start + 4 {
+                    let seq_num_bytes: [u8; 4] = buf[payload_start..payload_start + 4].try_into().unwrap();
+                    let seq_num = u32::from_be_bytes(seq_num_bytes);
+                    
+                    let mut clients_guard = clients.lock().unwrap();
+                    if let Some(client_info) = clients_guard.get_mut(&sender_id) {
+                        let key = (sender_id, seq_num);
+                        if client_info.last_sequence_numbers.contains(&key) {
+                            true
+                        } else {
+                            client_info.last_sequence_numbers.insert(key);
+                            if client_info.last_sequence_numbers.len() > MAX_DUPLICATE_CHECK * 2 {
+                                client_info.last_sequence_numbers.clear();
+                                println!("[SERVER] Cleared duplicate check buffer for client {}", sender_id);
+                            }
+                            false
                         }
-                        
+                    } else {
                         false
                     }
                 } else {
                     false
                 };
-                
+
                 if is_duplicate {
-                    println!("[DUPLICATE] Ignored duplicate packet #{} from {}", 
-                            u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]), addr);
+                    let _seq_num = u32::from_be_bytes(buf[payload_start..payload_start + 4].try_into().unwrap_or([0; 4]));
+                    println!("[DUPLICATE] Ignored duplicate packet #{} from client {} ({})", 
+                        _seq_num, sender_id, addr
+                    );
                     continue;
                 }
-                
-                // Пересылка всех пакетов кроме keep-alive (>1 байт)
-                if size > 1 {
-                    // Собираем адреса для пересылки заранее
-                    let client_addrs: Vec<SocketAddr> = clients.keys().cloned().collect();
-                    
-                    for client_addr in client_addrs {
-                        // КРИТИЧЕСКАЯ ИСПРАВЛЕНИЕ: отправляем ТОЛЬКО другим клиентам
-                        if client_addr != addr {
-                            match socket.send_to(&buf[..size], &client_addr) {
-                                Ok(sent) => {
-                                    // Добавлено указание отправителя для диагностики
-                                    println!("[FORWARD] {} bytes to {} (from {})", sent, client_addr, addr);
+
+                if size > payload_start + 4 {
+                    println!("[SERVER] Packet #{}: {} bytes (payload: {} bytes) from client {} ({})", 
+                        packet_count, size, size - payload_start, sender_id, addr);
+
+                    let clients_guard = clients.lock().unwrap();
+                    for (client_id, client_info) in clients_guard.iter() {
+                        if *client_id != sender_id {
+                            let mut forward_buf = Vec::with_capacity(CLIENT_ID_LEN + size - payload_start);
+                            forward_buf.extend_from_slice(&sender_id_bytes);
+                            forward_buf.extend_from_slice(&buf[payload_start..size]);
+
+                            match socket.send_to(&forward_buf, client_info.addr) {
+                                Ok(_sent) => {
+                                    // println!("[FORWARD] {} bytes to {} (from client {})", _sent, client_info.addr, sender_id);
                                 }
                                 Err(e) => {
-                                    eprintln!("[ERROR] Error sending to {}: {}", client_addr, e);
-                                    // Запоминаем проблемного клиента для удаления
-                                    clients.remove(&client_addr);
-                                    println!("[SERVER] Removed client {}", client_addr);
+                                    eprintln!("[ERROR] Error sending to {}: {}", client_info.addr, e);
                                 }
                             }
                         }
@@ -141,28 +152,31 @@ fn main() -> std::io::Result<()> {
                 }
             }
             Err(e) => {
-                if e.kind() == std::io::ErrorKind::WouldBlock {
-                    // Нет данных - нормальная ситуация
+                if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut {
+                    // Нормальная ситуация - таймаут
                 } else {
                     eprintln!("[ERROR] Receive error: {}", e);
                 }
             }
         }
         
-        // Очистка неактивных клиентов
-        let mut to_remove = Vec::new();
-        for (addr, client_info) in &clients {
-            if client_info.last_seen.elapsed() > CLIENT_TIMEOUT {
-                println!("[SERVER] Client timed out: {}", addr);
-                to_remove.push(*addr);
-            }
+        if packet_count % 100 == 0 {
+             let mut to_remove = Vec::new();
+             let clients_guard = clients.lock().unwrap();
+             for (client_id, client_info) in clients_guard.iter() {
+                 if client_info.last_seen.elapsed() > CLIENT_TIMEOUT {
+                     to_remove.push(*client_id);
+                 }
+             }
+             drop(clients_guard);
+
+             if !to_remove.is_empty() {
+                 let mut clients_guard_mut = clients.lock().unwrap();
+                 for client_id in to_remove {
+                     clients_guard_mut.remove(&client_id);
+                     println!("[SERVER] Client {} timed out and removed", client_id);
+                 }
+             }
         }
-        
-        for addr in to_remove {
-            clients.remove(&addr);
-        }
-        
-        // Пауза для уменьшения нагрузки на CPU
-        thread::sleep(Duration::from_millis(1));
     }
 }
